@@ -1431,7 +1431,7 @@ jobs:
             url: https://download.geofabrik.de/south-america/venezuela/venezuela-latest.osm.pbf
             out: south-america-venezuela
     steps:
-    - run: apt update && apt install curl
+    - run: apt update && apt install -y curl
     - name: Tailscale
       uses: tailscale/github-action@v4
       with:
