@@ -36,8 +36,22 @@ jobs:
           core.setOutput('html_url', html_url);
           core.setOutput('upload_url', upload_url);
           core.setOutput('tag_name', tag);
-  build:
+  preprocess:
     needs: prepare
+    runs-on: jkoan
+    defaults:
+      run:
+        working-directory: /mnt/navit-mapserver/
+    steps:
+      - uses: actions/checkout@v7
+      #- run: ./preprocessing/download-or-update.sh
+      #- run: ./preprocessing/extract.sh
+
+
+  build:
+    needs: 
+      - preprocess
+      - prepare
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/navit-gps/navit/maptool:trunk
@@ -1417,7 +1431,14 @@ jobs:
             url: https://download.geofabrik.de/south-america/venezuela/venezuela-latest.osm.pbf
             out: south-america-venezuela
     steps:
+    - name: Tailscale
+      uses: tailscale/github-action@v4
+      with:
+        oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+        oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+        tags: tag:ci
     - uses: actions/checkout@v4
+    - run: sleep 600 && echo testing if runners propperly connect to tailscale && exit 1
     - name: Download and build maps
       uses: actions/github-script@v9
       with:
