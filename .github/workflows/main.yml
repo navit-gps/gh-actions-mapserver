@@ -1437,7 +1437,7 @@ jobs:
       with:
         oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
         oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-        tags: tag:ci
+        tags: tag:gha
     - uses: actions/checkout@v4
     - run: sleep 600 && echo testing if runners propperly connect to tailscale && exit 1
     - name: Download and build maps
