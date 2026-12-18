@@ -59,7 +59,7 @@ jobs:
         run: python3 ${{ github.workspace }}/preprocessing/export_matrix.py
       - name: Start http Server
         run: |
-          nohup python3 -m htt.server --bind 100.112.149.93 -d countries > http-server.log 2>&1 &
+          nohup python3 -m http.server --bind 100.112.149.93 -d countries > http-server.log 2>&1 &
           echo $! > http-server.pid
 
 
