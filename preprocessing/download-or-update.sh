@@ -10,5 +10,5 @@ else
 fi
 
 # Mit osmupdate aktualisieren (resumable, zeigt Progress)
-osmupdate planet-old.osm.pbf planet-new.osm.pbf
+pyosmium-up-to-date -v --size 5120 planet-old.osm.pbf --outfile planet-new.osm.pbf
 echo "Update complete!"
