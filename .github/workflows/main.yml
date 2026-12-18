@@ -48,6 +48,7 @@ jobs:
       - name: Download/Update planet.osm.pbf to latest state
         run: ${{ github.workspace }}/preprocessing/download-or-update.sh
       - run: python3 ${{ github.workspace }}/preprocessing/osm_world_pipeline.py --input planet-new.osm.pbf
+      - run: mv planet-new.osm.pbf planet-old.osm.pbf
 
 
   build:
