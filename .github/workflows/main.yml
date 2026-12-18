@@ -1,6 +1,7 @@
 name: Process Maps
 env:
   GIT_EDITOR: true
+  PYTHONUNBUFFERED: "1"
 
 on:
   schedule:
