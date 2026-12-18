@@ -44,8 +44,8 @@ jobs:
         working-directory: /mnt/navit-mapserver/
     steps:
       - uses: actions/checkout@v7
-      #- run: ./preprocessing/download-or-update.sh
-      #- run: ./preprocessing/extract.sh
+      - run: ./preprocessing/download-or-update.sh
+      - run: python3 ./preprocessing/osm_world_pipeline.py --input planet-work.osm.pbf
 
 
   build:
