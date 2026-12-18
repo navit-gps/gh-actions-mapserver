@@ -49,6 +49,10 @@ jobs:
         run: ${{ github.workspace }}/preprocessing/download-or-update.sh
       - run: python3 ${{ github.workspace }}/preprocessing/osm_world_pipeline.py --input planet-new.osm.pbf
       - run: mv planet-new.osm.pbf planet-old.osm.pbf
+      - name: Start http Server
+        run: |
+          nohup python3 -m htt.server --bind 100.112.149.93 -d countries > http-server.log 2>&1 &
+          echo $! > http-server.pid
 
 
   build:
@@ -1517,3 +1521,19 @@ jobs:
             release_id: ${{needs.prepare.outputs.id}},
             draft: false,
           });
+  teardown:
+    defaults:
+      run:
+        working-directory: /mnt/navit-mapserver/
+    needs:
+    - prepare
+    - build
+    if: always()
+    runs-on: jkoan
+    steps:
+      - name: Stop http-Server
+        run: |
+          if [ -f http-server.pid ]; then
+            kill $(cat http-server.pid) || true
+            rm http-server.pid
+          fi
