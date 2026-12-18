@@ -55,6 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/navit-gps/navit/maptool:trunk
+      options: --privileged
     strategy:
       fail-fast: false
       max-parallel: 2
