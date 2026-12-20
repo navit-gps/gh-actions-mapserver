@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 import argparse
-import glob
 import json
 import math
 import os
+import re
 import subprocess
 import sys
+import unicodedata
+from pathlib import Path
 
-# Großzügige Bounding-Boxes [min_lon, min_lat, max_lon, max_lat] mit deutlicher Überlappung,
-# damit grenzüberschreitende Wege (complete_ways) an Kontinentalgrenzen (z. B. Türkei, Ägypten, Mittelamerika) nicht abreißen.
+# Lückenlose Welt-Partitionierung mit mind. 4° Überlappung (min_lon > max_lon = über Datumsgrenze ±180°)
 CONTINENTS = {
-    "europe":        [-32.0, 27.0, 48.0, 72.0],
-    "asia":          [24.0, -12.0, 180.0, 82.0],
-    "africa":        [-26.0, -36.0, 64.0, 38.5],
-    "north_america": [-172.0, 5.0, -10.0, 84.0],
-    "south_america": [-93.0, -57.0, -28.0, 16.0],
-    "oceania":       [110.0, -55.0, 180.0, 10.0],
-    "antarctica":    [-180.0, -90.0, 180.0, -60.0],
+    "europe":        [-36.0, 27.0, 48.0, 90.0],
+    "asia":          [24.0, -12.0, -168.0, 90.0],
+    "africa":        [-36.0, -62.0, 98.0, 38.5],
+    "north_america": [170.0, 5.0, -10.0, 90.0],
+    "south_america": [-124.0, -62.0, -24.0, 16.0],
+    "oceania":       [94.0, -62.0, -118.0, 15.0],
+    "antarctica":    [-180.0, -90.0, 180.0, -58.0],
 }
 
 
@@ -77,6 +78,12 @@ def parse_args():
         help="Extraktionsstrategie für die Länder in Schritt 3 (Standard: complete_ways)"
     )
     parser.add_argument(
+        "--max-size-mb",
+        type=int,
+        default=2048,
+        help="Maximale Dateigröße in MB vor automatischem Sub-Split (Standard: 2048)"
+    )
+    parser.add_argument(
         "--skip-borders",
         action="store_true",
         help="Schritt 1 überspringen, falls borders/ bereits existiert"
@@ -99,6 +106,121 @@ def parse_args():
     return parser.parse_args()
 
 
+def slugify(text):
+    for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss"), ("Ä", "ae"), ("Ö", "oe"), ("Ü", "ue")):
+        text = text.replace(a, b)
+    s = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "unknown"
+
+
+def parse_opl_relations(pbf_file, target_levels):
+    opl_output = subprocess.check_output(
+        ["osmium", "cat", "-t", "relation", "-f", "opl", str(pbf_file)],
+        text=True
+    )
+    rels = []
+    for line in opl_output.splitlines():
+        if not line.startswith("r"):
+            continue
+        parts = line.split(" ")
+        tags_part = next((p[1:] for p in parts if p.startswith("T")), "")
+        tags = dict(item.split("=", 1) for item in tags_part.split(",") if "=" in item)
+        lvl = int(tags["admin_level"]) if tags.get("admin_level", "").isdigit() else 0
+        if lvl not in target_levels:
+            continue
+        iso1 = (tags.get("ISO3166-1") or tags.get("ISO3166-1:alpha2") or "").replace("/", "_").strip()
+        iso2 = (tags.get("ISO3166-2") or "").replace("/", "_").strip()
+        raw_name = (
+            (tags.get("name:en") or tags.get("int_name") or tags.get("name"))
+            if lvl == 2
+            else (tags.get("name") or tags.get("name:en"))
+        )
+        rels.append({
+            "rel_id": parts[0],
+            "level": lvl,
+            "iso1": iso1,
+            "iso2": iso2,
+            "slug": slugify(raw_name or iso2 or iso1 or parts[0]),
+        })
+    return rels
+
+
+def split_border_next_level(source_pbf, parent_border_pbf, target_subdir):
+    """Extrahiert die nächste verfügbare admin_level-Ebene (z.B. 2->3 oder 2->4->5) in target_subdir."""
+    parents = parse_opl_relations(parent_border_pbf, {2, 3, 4, 5})
+    if not parents:
+        return []
+    parent = min(parents, key=lambda r: r["level"])
+    p_lvl = parent["level"]
+    cand_levels = set(range(p_lvl + 1, min(p_lvl + 4, 7)))
+
+    tmp_sub = f"{parent_border_pbf}.sub.tmp.osm.pbf"
+    subprocess.run(
+        [
+            "osmium", "tags-filter",
+            str(source_pbf),
+            "r/boundary=administrative",
+            f"r/admin_level={','.join(map(str, cand_levels))}",
+            "-o", tmp_sub,
+            "--overwrite"
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL
+    )
+    try:
+        kids = parse_opl_relations(tmp_sub, cand_levels)
+        if p_lvl == 2 and parent["iso1"]:
+            kids = [r for r in kids if r["iso1"] == parent["iso1"] or r["iso2"].startswith(f"{parent['iso1']}-")]
+        elif p_lvl >= 3 and kids:
+            clip_tmp = f"{parent_border_pbf}.clip.tmp.osm.pbf"
+            subprocess.run(
+                [
+                    "osmium", "extract",
+                    "-p", str(parent_border_pbf),
+                    "-s", "simple",
+                    tmp_sub,
+                    "-o", clip_tmp,
+                    "--overwrite"
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+            valid_ids = {r["rel_id"] for r in parse_opl_relations(clip_tmp, cand_levels)}
+            os.remove(clip_tmp)
+            kids = [r for r in kids if r["rel_id"] in valid_ids]
+
+        if not kids:
+            return []
+        next_lvl = min(r["level"] for r in kids)
+        chosen = [r for r in kids if r["level"] == next_lvl]
+
+        os.makedirs(target_subdir, exist_ok=True)
+        out_files = []
+        for k in chosen:
+            out_pbf = os.path.join(target_subdir, f"{k['slug']}.osm.pbf")
+            if os.path.exists(out_pbf):
+                out_pbf = os.path.join(target_subdir, f"{k['slug']}-{slugify(k['iso2'] or k['rel_id'])}.osm.pbf")
+            subprocess.run(
+                [
+                    "osmium", "getid",
+                    "-r", "-t",
+                    tmp_sub, k["rel_id"],
+                    "-o", out_pbf,
+                    "--overwrite"
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+            out_files.append(out_pbf)
+        return out_files
+    finally:
+        if os.path.exists(tmp_sub):
+            os.remove(tmp_sub)
+
+
 def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
     print("\n=== SCHRITT 1: Alle Landesgrenzen (admin_level=2) extrahieren ===")
     os.makedirs(borders_dir, exist_ok=True)
@@ -110,7 +232,7 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
                 "osmium", "tags-filter",
                 planet_file,
                 "r/boundary=administrative",
-                "r/admin_level=2",
+                "r/admin_level=2,3,4,5,6",
                 "-o", temp_file,
                 "--overwrite"
             ],
@@ -119,27 +241,15 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
 
         print("::endgroup::")
         print("::group::2/3: Lese Länder-Relationen und ISO-Codes aus...")
-        opl_output = subprocess.check_output(
-            ["osmium", "cat", "-t", "relation", "-f", "opl", temp_file],
-            text=True
-        )
+        countries = parse_opl_relations(temp_file, {2})
 
         seen_codes = set()
         count = 0
 
         print("::endgroup::")
         print(f"::group::3/3: Erstelle einzelne Grenz-PBFs in '{borders_dir}/'...")
-        for line in opl_output.splitlines():
-            if not line.startswith("r"):
-                continue
-
-            parts = line.split(" ")
-            rel_id = parts[0]
-
-            tags_part = next((p[1:] for p in parts if p.startswith("T")), "")
-            tags = dict(item.split("=", 1) for item in tags_part.split(",") if "=" in item)
-
-            iso = tags.get("ISO3166-1") or tags.get("ISO3166-1:alpha2")
+        for c in countries:
+            iso = c["iso1"]
             if not iso:
                 continue
 
@@ -148,13 +258,15 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
                 continue
 
             seen_codes.add(iso_clean)
-            border_file = os.path.join(borders_dir, f"{iso_clean}.osm.pbf")
+            border_file = os.path.join(borders_dir, f"{c['slug']}.osm.pbf")
+            if os.path.exists(border_file):
+                border_file = os.path.join(borders_dir, f"{c['slug']}-{slugify(iso_clean)}.osm.pbf")
 
             subprocess.run(
                 [
                     "osmium", "getid",
                     "-r", "-t",
-                    temp_file, rel_id,
+                    temp_file, c["rel_id"],
                     "-o", border_file,
                     "--overwrite"
                 ],
@@ -162,10 +274,26 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL
             )
-            count += 1
-            print(f"  [{count}] Erstellt: {border_file} ({rel_id})")
 
-        print("::endgroup::") 
+            # Wenn Land nicht in einen Kontinent passt (z.B. FR, NL, US, RU), rekursiv in Sub-Ordner aufteilen
+            queue = [border_file]
+            while queue:
+                cur = queue.pop(0)
+                if match_continent(get_bbox_from_pbf(cur), cur) is not None:
+                    continue
+                rels = parse_opl_relations(cur, {2, 3, 4, 5})
+                if not rels or min(r["level"] for r in rels) > 5:
+                    continue
+                sub_dir = cur.replace(".osm.pbf", "")
+                kids = split_border_next_level(temp_file, cur, sub_dir)
+                if kids and any(match_continent(get_bbox_from_pbf(k), k) is not None for k in kids):
+                    os.remove(cur)
+                    queue.extend(kids)
+
+            count += 1
+            print(f"  [{count}] Erstellt: {c['slug']} ({c['rel_id']})")
+
+        print("::endgroup::")
         print(f"Schritt 1 abgeschlossen: {count} Grenz-PBFs in '{borders_dir}/' erstellt.")
 
     finally:
@@ -183,12 +311,15 @@ def step2_split_continents(planet_file, continents_dir, continent_chunk_size):
         if os.path.exists(out_file) and os.path.getsize(out_file) > 0:
             print(f"  Überspringe existierenden Kontinent: {out_file}")
             continue
+        x1, y1, x2, y2 = bbox
+        if x1 <= x2:
+            ext = {"output": out_file, "bbox": bbox}
+        else:
+            rect = lambda a, b: [[[a, y1], [b, y1], [b, y2], [a, y2], [a, y1]]]
+            ext = {"output": out_file, "polygon": {"type": "MultiPolygon", "coordinates": [rect(x1, 180.0), rect(-180.0, x2)]}}
         pending.append({
             "name": name,
-            "extract": {
-                "output": out_file,
-                "bbox": bbox
-            }
+            "extract": ext
         })
 
     if not pending:
@@ -238,26 +369,31 @@ def get_bbox_from_pbf(pbf_file):
     return [float(x) for x in out.strip("()").split(",")]
 
 
-def match_continent(country_bbox):
+def match_continent(country_bbox, border_pbf=None):
     """Ordnet ein Land einem Kontinent zu, wenn dessen überlappende BBox das Land komplett umschließt."""
     if not country_bbox:
         return None
     c_min_lon, c_min_lat, c_max_lon, c_max_lat = country_bbox
 
-    # Länder über die Datumsgrenze (z. B. Russland, Fidschi, Kiribati) direkt aus Planet schneiden
-    if c_min_lon < -170.0 and c_max_lon > 170.0:
-        return None
-
     for name, (b_min_lon, b_min_lat, b_max_lon, b_max_lat) in CONTINENTS.items():
-        if (c_min_lon >= b_min_lon and c_max_lon <= b_max_lon and
-                c_min_lat >= b_min_lat and c_max_lat <= b_max_lat):
-            return name
+        if c_min_lat < b_min_lat or c_max_lat > b_max_lat:
+            continue
+        if b_min_lon <= b_max_lon:
+            if c_min_lon >= b_min_lon and c_max_lon <= b_max_lon:
+                return name
+        else:
+            if (c_min_lon >= b_min_lon and c_max_lon <= 180.0) or (c_min_lon >= -180.0 and c_max_lon <= b_max_lon):
+                return name
+            if border_pbf:
+                nodes = subprocess.check_output(["osmium", "cat", "-t", "node", "-f", "opl", str(border_pbf)], text=True)
+                if not any(b_max_lon < float(p[1:]) < b_min_lon for l in nodes.splitlines() for p in l.split(" ") if p.startswith("x")):
+                    return name
     return None
 
 
-def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir, chunk_size, strategy, use_continents, skip_existing, dry_run):
+def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir, chunk_size, strategy, use_continents, skip_existing, dry_run, max_size_mb=2048):
     print(f"\n=== SCHRITT 3: Länder-Export (-s {strategy}) ===")
-    border_files = sorted(glob.glob(os.path.join(borders_dir, "*.osm.pbf")))
+    border_files = sorted(str(p) for p in Path(borders_dir).rglob("*.osm.pbf"))
     if not border_files:
         print(f"Fehler: Keine *.osm.pbf Dateien in '{borders_dir}' gefunden.", file=sys.stderr)
         sys.exit(1)
@@ -266,11 +402,19 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
 
     buckets = {name: [] for name in CONTINENTS}
     buckets["planet"] = []
+    exported_items = []
 
     skipped = 0
     for border_path in border_files:
-        iso = os.path.basename(border_path).replace(".osm.pbf", "")
-        out_path = os.path.join(output_dir, f"{iso}.osm.pbf")
+        rel_parts = Path(border_path).relative_to(borders_dir).with_suffix("").with_suffix("").parts
+        cont = "planet"
+        if use_continents:
+            bbox = get_bbox_from_pbf(border_path)
+            matched = match_continent(bbox, border_path)
+            if matched and os.path.exists(os.path.join(continents_dir, f"{matched}.osm.pbf")):
+                cont = matched
+
+        out_path = os.path.join(output_dir, f"{cont.replace('_', '-')}-{'-'.join(rel_parts)}.osm.pbf")
 
         if skip_existing and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             skipped += 1
@@ -284,16 +428,8 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
             }
         }
 
-        if use_continents:
-            bbox = get_bbox_from_pbf(border_path)
-            cont = match_continent(bbox)
-            cont_file = os.path.join(continents_dir, f"{cont}.osm.pbf") if cont else ""
-            if cont and os.path.exists(cont_file):
-                buckets[cont].append(entry)
-            else:
-                buckets["planet"].append(entry)
-        else:
-            buckets["planet"].append(entry)
+        buckets[cont].append(entry)
+        exported_items.append((border_path, out_path, cont))
 
     if skipped:
         print(f"Info: {skipped} bereits vorhandene Länder wurden übersprungen (--skip-existing).")
@@ -320,6 +456,7 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
             print(f"  --- [{source_name}] Durchlauf {i + 1}/{num_chunks}: {', '.join(isos_in_chunk)} ---")
 
             if dry_run:
+                print("::endgroup::")
                 continue
 
             try:
@@ -339,6 +476,47 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
                 print(f"Die Config '{config_file}' wurde zur Fehlersuche behalten.", file=sys.stderr)
                 sys.exit(1)
             print("::endgroup::")
+
+    # Rekursiver Größen-Split (> max_size_mb) direkt aus den exportierten Dateien
+    if dry_run:
+        return
+
+    queue = list(exported_items)
+    while queue:
+        b_path, out_path, cont = queue.pop(0)
+        if not os.path.exists(out_path) or os.path.getsize(out_path) <= max_size_mb * 1024 * 1024:
+            continue
+
+        sub_dir = b_path.replace(".osm.pbf", "")
+        kids = split_border_next_level(out_path, b_path, sub_dir)
+        if not kids:
+            continue
+
+        print(f"\nGrößen-Split {os.path.basename(out_path)} -> {len(kids)} Sub-Regionen")
+        sub_entries = []
+        for k_path in kids:
+            rel_parts = Path(k_path).relative_to(borders_dir).with_suffix("").with_suffix("").parts
+            sub_out = os.path.join(output_dir, f"{cont.replace('_', '-')}-{'-'.join(rel_parts)}.osm.pbf")
+            sub_entries.append({"output": sub_out, "polygon": {"file_name": k_path, "file_type": "osm"}})
+            queue.append((k_path, sub_out, cont))
+
+        c_size = chunk_size if chunk_size > 0 else len(sub_entries)
+        num_chunks = math.ceil(len(sub_entries) / c_size)
+        for i in range(num_chunks):
+            chunk = sub_entries[i * c_size : (i + 1) * c_size]
+            cfg = f"extracts_split_{slugify(os.path.basename(sub_dir))}_part_{i + 1}_of_{num_chunks}.json"
+            with open(cfg, "w") as f:
+                json.dump({"extracts": chunk}, f, indent=2)
+            try:
+                subprocess.run(["osmium", "extract", "-s", strategy, "-c", cfg, out_path, "--overwrite"], check=True)
+                os.remove(cfg)
+            except subprocess.CalledProcessError as e:
+                print(f"Fehler beim Split von {os.path.basename(out_path)}: {e}", file=sys.stderr)
+                sys.exit(1)
+
+        os.remove(out_path)
+        if os.path.exists(b_path):
+            os.remove(b_path)
 
 
 def main():
@@ -363,7 +541,8 @@ def main():
         strategy=args.strategy,
         use_continents=(not args.skip_continents),
         skip_existing=args.skip_existing,
-        dry_run=args.dry_run
+        dry_run=args.dry_run,
+        max_size_mb=args.max_size_mb
     )
 
     if args.dry_run:
@@ -374,5 +553,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
