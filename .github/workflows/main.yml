@@ -59,7 +59,7 @@ jobs:
         run: python3 ${{ github.workspace }}/preprocessing/export_matrix.py
       - name: Start http Server
         run: |
-          nohup python3 -m http.server --bind 100.112.149.93 -d countries 8080 > http-server.log 2>&1 &
+          nohup python3 -m http.server --bind 100.112.149.93 -d countries 2207 > http-server.log 2>&1 &
           echo $! > http-server.pid
 
 
@@ -106,7 +106,7 @@ jobs:
             '--timeout=30',
             '--read-timeout=60',
             '-O', '${{ matrix.target }}',
-            'http://100.112.149.93:8080/${{ matrix.target }}',
+            'http://100.112.149.93:2207/${{ matrix.target }}',
           ], {stdio: 'inherit'});
 
           execFileSync('maptool', [
