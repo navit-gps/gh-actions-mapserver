@@ -83,8 +83,9 @@ jobs:
       with:
         oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
         oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-        ping: 100.112.149.93,navit-vm.tail36ea38.ts.net
         tags: tag:gha
+    - run: tailscale status
+    - run: tailscale ping navit-vm
     - uses: actions/checkout@v4
     - name: Download and build maps
       uses: actions/github-script@v9
