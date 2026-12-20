@@ -64,7 +64,7 @@ jobs:
         run: python3 ${{ github.workspace }}/preprocessing/export_matrix.py
       - name: Start http Server
         run: |
-          nohup python3 -m http.server --bind 100.112.149.93 -d countries 2207 > http-server.log 2>&1 &
+          nohup python3 -m http.server --bind 100.116.17.72 -d countries 2207 > http-server.log 2>&1 &
           echo $! > http-server.pid
 
 
@@ -90,7 +90,7 @@ jobs:
         oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
         tags: tag:gha
     - run: tailscale status
-    - run: tailscale ping 100.112.149.93
+    - run: tailscale ping 100.116.17.72
     - uses: actions/checkout@v4
     - name: Download and build maps
       uses: actions/github-script@v9
@@ -109,7 +109,7 @@ jobs:
             '--timeout=30',
             '--read-timeout=60',
             '-O', '${{ matrix.target }}',
-            'http://100.112.149.93:2207/${{ matrix.target }}',
+            'http://100.116.17.72:2207/${{ matrix.target }}',
           ], {stdio: 'inherit'});
 
           execFileSync('maptool', [
