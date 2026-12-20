@@ -85,7 +85,6 @@ jobs:
         oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
         tags: tag:gha
     - uses: actions/checkout@v4
-    - run: sleep 600 && echo testing if runners propperly connect to tailscale && exit 1
     - name: Download and build maps
       uses: actions/github-script@v9
       with:
