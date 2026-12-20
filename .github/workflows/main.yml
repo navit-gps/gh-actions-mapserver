@@ -53,7 +53,7 @@ jobs:
       #  run: ${{ github.workspace }}/preprocessing/download-or-update.sh
       #- run: python3 ${{ github.workspace }}/preprocessing/osm_world_pipeline.py --input planet-new.osm.pbf
       #  timeout-minutes: 2880
-      - run: mv planet-new.osm.pbf planet-old.osm.pbf
+      #- run: mv planet-new.osm.pbf planet-old.osm.pbf
       - name: Generate Build Matrix
         id: matrix
         run: python3 ${{ github.workspace }}/preprocessing/export_matrix.py
