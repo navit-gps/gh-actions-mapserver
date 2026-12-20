@@ -78,7 +78,6 @@ jobs:
       options: --privileged
     strategy:
       fail-fast: false
-      max-parallel: 10
       matrix:
         target: ${{ fromJson(needs.preprocess.outputs.matrix) }}
     steps:
