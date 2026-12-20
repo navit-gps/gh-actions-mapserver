@@ -90,7 +90,7 @@ jobs:
         oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
         tags: tag:gha
     - run: tailscale status
-    - run: tailscale ping navit-vm
+    - run: tailscale ping 100.112.149.93
     - uses: actions/checkout@v4
     - name: Download and build maps
       uses: actions/github-script@v9
