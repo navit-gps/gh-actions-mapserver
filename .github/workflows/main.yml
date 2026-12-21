@@ -54,11 +54,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: chmod u+x ${{ github.workspace }}/preprocessing/download-or-update.sh
-      #- name: Download/Update planet.osm.pbf to latest state
-      #  run: ${{ github.workspace }}/preprocessing/download-or-update.sh
-      #- run: python3 ${{ github.workspace }}/preprocessing/osm_world_pipeline.py --input planet-new.osm.pbf
-      #  timeout-minutes: 2880
-      #- run: mv planet-new.osm.pbf planet-old.osm.pbf
+      - name: Download/Update planet.osm.pbf to latest state
+        run: ${{ github.workspace }}/preprocessing/download-or-update.sh
+      - run: python3 ${{ github.workspace }}/preprocessing/osm_world_pipeline.py --input planet-new.osm.pbf
+        timeout-minutes: 2880
+      - run: mv planet-new.osm.pbf planet-old.osm.pbf
       - name: Generate Build Matrix
         id: matrix
         run: python3 ${{ github.workspace }}/preprocessing/export_matrix.py
