@@ -316,7 +316,10 @@ def step2_split_continents(planet_file, continents_dir, continent_chunk_size):
             ext = {"output": out_file, "bbox": bbox}
         else:
             rect = lambda a, b: [[[a, y1], [b, y1], [b, y2], [a, y2], [a, y1]]]
-            ext = {"output": out_file, "polygon": {"type": "MultiPolygon", "coordinates": [rect(x1, 180.0), rect(-180.0, x2)]}}
+            ext = {
+                "output": out_file,
+                "multipolygon": [rect(x1, 180.0), rect(-180.0, x2)]
+            }
         pending.append({
             "name": name,
             "extract": ext
