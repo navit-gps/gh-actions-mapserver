@@ -63,9 +63,8 @@ jobs:
         id: matrix
         run: python3 ${{ github.workspace }}/preprocessing/export_matrix.py
       - name: Start http Server
-        run: |
-          nohup python3 -m http.server --bind 100.116.17.72 -d countries 2207 > http-server.log 2>&1 &
-          echo $! > http-server.pid
+        run: docker run -dit --name http-server -p 2207:80 -v "$PWD/countries":/usr/local/apache2/htdocs/ registry.hub.docker.com/library/httpd:alpine
+
 
 
   build:
@@ -161,8 +160,4 @@ jobs:
     runs-on: jkoan
     steps:
       - name: Stop http-Server
-        run: |
-          if [ -f http-server.pid ]; then
-            kill $(cat http-server.pid) || true
-            rm http-server.pid
-          fi
+        run: docker stop http-server
