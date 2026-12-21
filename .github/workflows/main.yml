@@ -59,7 +59,7 @@ jobs:
       - run: rm -rf borders continents countries
       - run: python3 ${{ github.workspace }}/preprocessing/osm_world_pipeline.py --input planet-old.osm.pbf
         timeout-minutes: 2880
-      - run: mv planet-new.osm.pbf planet-old.osm.pbf
+      #- run: mv planet-new.osm.pbf planet-old.osm.pbf
       - name: Generate Build Matrix
         id: matrix
         run: python3 ${{ github.workspace }}/preprocessing/export_matrix.py
