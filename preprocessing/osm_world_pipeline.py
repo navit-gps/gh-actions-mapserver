@@ -445,7 +445,7 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
         print(f"\nQuelle: '{source_name}' ({os.path.basename(source_pbf)}) -> {len(entries)} Länder in {num_chunks} Durchlauf/Durchläufen (max. {c_size} pro Durchlauf)")
 
         for i in range(num_chunks):
-            print(f"::group::Extracting Set {i + 1}/{num_chunks} from Continent {source_name} ({c_index}/{len(buckets.items())})")
+            print(f"::group::Extracting Set {i + 1}/{num_chunks} from Continent {source_name} ({c_index+1}/{len(buckets.items())})")
             chunk = entries[i * c_size : (i + 1) * c_size]
             config_file = f"extracts_{source_name}_part_{i + 1}_of_{num_chunks}.json"
 
