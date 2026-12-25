@@ -161,6 +161,7 @@ def split_border_next_level(source_pbf, parent_border_pbf, target_subdir):
             str(source_pbf),
             "r/boundary=administrative",
             f"r/admin_level={','.join(map(str, cand_levels))}",
+            "--output-format", "pbf,add_metadata=false,pbf_compression=lz4",
             "-o", tmp_sub,
             "--overwrite"
         ],
@@ -179,6 +180,7 @@ def split_border_next_level(source_pbf, parent_border_pbf, target_subdir):
                     "osmium", "extract",
                     "-p", str(parent_border_pbf),
                     "-s", "simple",
+                    "--output-format", "pbf,add_metadata=false,pbf_compression=lz4",
                     tmp_sub,
                     "-o", clip_tmp,
                     "--overwrite"
@@ -206,6 +208,7 @@ def split_border_next_level(source_pbf, parent_border_pbf, target_subdir):
                 [
                     "osmium", "getid",
                     "-r", "-t",
+                    "--output-format", "pbf,add_metadata=false,pbf_compression=lz4",
                     tmp_sub, k["rel_id"],
                     "-o", out_pbf,
                     "--overwrite"
@@ -233,6 +236,7 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
                 planet_file,
                 "r/boundary=administrative",
                 "r/admin_level=2,3,4,5,6",
+                "--output-format", "pbf,add_metadata=false,pbf_compression=lz4",
                 "-o", temp_file,
                 "--overwrite"
             ],
@@ -266,6 +270,7 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
                 [
                     "osmium", "getid",
                     "-r", "-t",
+                    "--output-format", "pbf,add_metadata=false,pbf_compression=lz4",
                     temp_file, c["rel_id"],
                     "-o", border_file,
                     "--overwrite"
@@ -313,11 +318,12 @@ def step2_split_continents(planet_file, continents_dir, continent_chunk_size):
             continue
         x1, y1, x2, y2 = bbox
         if x1 <= x2:
-            ext = {"output": out_file, "bbox": bbox}
+            ext = {"output": out_file, "output_format": "pbf,add_metadata=false,pbf_compression=lz4", "bbox": bbox}
         else:
             rect = lambda a, b: [[[a, y1], [b, y1], [b, y2], [a, y2], [a, y1]]]
             ext = {
                 "output": out_file,
+                "output_format": "pbf,add_metadata=false,pbf_compression=lz4",
                 "multipolygon": [rect(x1, 180.0), rect(-180.0, x2)]
             }
         pending.append({
@@ -425,6 +431,7 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
 
         entry = {
             "output": out_path,
+            "output_format": "pbf,add_metadata=false",
             "polygon": {
                 "file_name": border_path,
                 "file_type": "osm"
@@ -500,7 +507,11 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
         for k_path in kids:
             rel_parts = Path(k_path).relative_to(borders_dir).with_suffix("").with_suffix("").parts
             sub_out = os.path.join(output_dir, f"{cont.replace('_', '-')}-{'-'.join(rel_parts)}.osm.pbf")
-            sub_entries.append({"output": sub_out, "polygon": {"file_name": k_path, "file_type": "osm"}})
+            sub_entries.append({
+                "output": sub_out,
+                "output_format": "pbf,add_metadata=false",
+                "polygon": {"file_name": k_path, "file_type": "osm"}
+            })
             queue.append((k_path, sub_out, cont))
 
         c_size = chunk_size if chunk_size > 0 else len(sub_entries)
