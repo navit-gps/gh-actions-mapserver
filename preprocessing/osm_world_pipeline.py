@@ -229,7 +229,7 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
     os.makedirs(borders_dir, exist_ok=True)
 
     try:
-        print(f"::group::1/3: Filtere alle Staatsgrenzen aus '{planet_file}'...")
+        print(f"1/3: Filtere alle Staatsgrenzen aus '{planet_file}'...")
         subprocess.run(
             [
                 "osmium", "tags-filter",
@@ -243,14 +243,12 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
             check=True
         )
 
-        print("::endgroup::")
-        print("::group::2/3: Lese Länder-Relationen und ISO-Codes aus...")
+        print("2/3: Lese Länder-Relationen und ISO-Codes aus...")
         countries = parse_opl_relations(temp_file, {2})
 
         seen_codes = set()
         count = 0
 
-        print("::endgroup::")
         print(f"::group::3/3: Erstelle einzelne Grenz-PBFs in '{borders_dir}/'...")
         for c in countries:
             iso = c["iso1"]
@@ -307,7 +305,7 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
 
 
 def step2_split_continents(planet_file, continents_dir, continent_chunk_size):
-    print("\n=== SCHRITT 2: Kontinent-Split mit Überlappung (-s simple) ===")
+    print("::group::=== SCHRITT 2: Kontinent-Split mit Überlappung (-s simple) ===")
     os.makedirs(continents_dir, exist_ok=True)
 
     pending = []
@@ -347,7 +345,7 @@ def step2_split_continents(planet_file, continents_dir, continent_chunk_size):
         with open(config_file, "w") as f:
             json.dump({"extracts": extracts}, f, indent=2)
 
-        print(f"::group::Schneide Kontinent-Paket {i + 1}/{num_chunks} ({', '.join(names)}) mit '-s simple'...")
+        print(f"Schneide Kontinent-Paket {i + 1}/{num_chunks} ({', '.join(names)}) mit '-s simple'...")
         try:
             subprocess.run(
                 [
@@ -364,7 +362,7 @@ def step2_split_continents(planet_file, continents_dir, continent_chunk_size):
             print(f"Fehler beim Kontinent-Split ({', '.join(names)}): {e}", file=sys.stderr)
             sys.exit(1)
 
-        print("::endgroup::")
+    print("::endgroup::")
 
 
 def get_bbox_from_pbf(pbf_file):
@@ -452,10 +450,10 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
         c_size = chunk_size if chunk_size > 0 else len(entries)
         num_chunks = math.ceil(len(entries) / c_size)
 
-        print(f"\nQuelle: '{source_name}' ({os.path.basename(source_pbf)}) -> {len(entries)} Länder in {num_chunks} Durchlauf/Durchläufen (max. {c_size} pro Durchlauf)")
+        print(f"::group::Quelle: '{source_name}' ({os.path.basename(source_pbf)}) -> {len(entries)} Länder in {num_chunks} Durchlauf/Durchläufen")
 
         for i in range(num_chunks):
-            print(f"::group::Extracting Set {i + 1}/{num_chunks} from Continent {source_name} ({c_index+1}/{len(buckets.items())})")
+            print(f"Extracting Set {i + 1}/{num_chunks} from Continent {source_name} ({c_index+1}/{len(buckets.items())})")
             chunk = entries[i * c_size : (i + 1) * c_size]
             config_file = f"extracts_{source_name}_part_{i + 1}_of_{num_chunks}.json"
 
@@ -466,7 +464,6 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
             print(f"  --- [{source_name}] Durchlauf {i + 1}/{num_chunks}: {', '.join(isos_in_chunk)} ---")
 
             if dry_run:
-                print("::endgroup::")
                 continue
 
             try:
@@ -485,7 +482,8 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
                 print(f"Fehler bei [{source_name}] Durchlauf {i + 1}: {e}", file=sys.stderr)
                 print(f"Die Config '{config_file}' wurde zur Fehlersuche behalten.", file=sys.stderr)
                 sys.exit(1)
-            print("::endgroup::")
+        
+        print("::endgroup::")
 
     # Rekursiver Größen-Split (> max_size_mb) direkt aus den exportierten Dateien
     if dry_run:
