@@ -4,8 +4,10 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 import unicodedata
 from pathlib import Path
 
@@ -19,6 +21,8 @@ CONTINENTS = {
     "oceania":       [94.0, -62.0, -118.0, 15.0],
     "antarctica":    [-180.0, -90.0, 180.0, -58.0],
 }
+
+MAX_CACHE_AGE = 14 * 24 * 3600
 
 
 def parse_args():
@@ -38,6 +42,11 @@ def parse_args():
         "-b", "--borders-dir",
         default="borders",
         help="Ordner für die einzelnen Grenz-PBFs (Standard: ./borders)"
+    )
+    parser.add_argument(
+        "--border-cache-dir",
+        default="/mnt/navit-mapserver/border-cache",
+        help="Fallback-Cache für valide Grenzen bis 14 Tage (Standard: /mnt/navit-mapserver/border-cache)"
     )
     parser.add_argument(
         "--continents-dir",
@@ -62,8 +71,8 @@ def parse_args():
     parser.add_argument(
         "-c", "--chunk-size",
         type=int,
-        default=2,
-        help="Anzahl der Länder pro Durchlauf bei complete_ways (Standard: 2 für 6 GB RAM, 0 = alle)"
+        default=0,
+        help="Anzahl der Länder pro Durchlauf bei complete_ways (Standard: 0 = dynamisches RAM-Batching für 10 GB RAM)"
     )
     parser.add_argument(
         "--continent-chunk-size",
@@ -111,6 +120,35 @@ def slugify(text):
         text = text.replace(a, b)
     s = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii").lower()
     return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "unknown"
+
+
+def validate_and_cache_borders(borders_dir, cache_dir):
+    """Validiert Grenz-PBFs per osmium export und nutzt bis zu 14 Tage alte Cache-Fallbacks bei Fehlern."""
+    b_root, c_root = Path(borders_dir), Path(cache_dir)
+    c_root.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for pbf in sorted(b_root.rglob("*.osm.pbf")):
+        if ".tmp." in pbf.name:
+            continue
+        rel = pbf.relative_to(b_root)
+        cached = c_root / rel
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            ["osmium", "export", "--geometry-types=polygon", "--output-format=geojsonseq", str(pbf)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        if pbf.stat().st_size > 0 and res.returncode == 0 and res.stdout.strip():
+            shutil.copy2(pbf, cached)
+            os.utime(cached, (now, now))
+        elif cached.exists() and (now - cached.stat().st_mtime) <= MAX_CACHE_AGE:
+            print(f"  ♻️ Cache-Fallback für ungültige Grenze: {rel}")
+            shutil.copy2(cached, pbf)
+        else:
+            print(f"  ❌ Ungültige Grenze ohne gültigen Cache entfernt: {rel}")
+            pbf.unlink(missing_ok=True)
+    for cached in c_root.rglob("*.osm.pbf"):
+        if (now - cached.stat().st_mtime) > MAX_CACHE_AGE:
+            cached.unlink(missing_ok=True)
 
 
 def parse_opl_relations(pbf_file, target_levels):
@@ -224,7 +262,7 @@ def split_border_next_level(source_pbf, parent_border_pbf, target_subdir):
             os.remove(tmp_sub)
 
 
-def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
+def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp, cache_dir):
     print("\n=== SCHRITT 1: Alle Landesgrenzen (admin_level=2) extrahieren ===")
     os.makedirs(borders_dir, exist_ok=True)
 
@@ -296,6 +334,7 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp):
             count += 1
             print(f"  [{count}] Erstellt: {c['slug']} ({c['rel_id']})")
 
+        validate_and_cache_borders(borders_dir, cache_dir)
         print("::endgroup::")
         print(f"Schritt 1 abgeschlossen: {count} Grenz-PBFs in '{borders_dir}/' erstellt.")
 
@@ -376,6 +415,30 @@ def get_bbox_from_pbf(pbf_file):
     return [float(x) for x in out.strip("()").split(",")]
 
 
+def make_batches(entries, chunk_size, ram_budget=170):
+    """Erstellt feste Chunks (chunk_size > 0) oder RAM-gewichtete First-Fit-Decreasing Batches (chunk_size == 0)."""
+    if chunk_size > 0:
+        return [entries[i * chunk_size : (i + 1) * chunk_size] for i in range(math.ceil(len(entries) / chunk_size))]
+
+    def cost(entry):
+        p = entry["polygon"]["file_name"]
+        bbox = get_bbox_from_pbf(p)
+        area = abs((bbox[2] - bbox[0]) * (bbox[3] - bbox[1])) if bbox else 0.0
+        return max(6, min(100, min(85, int((area ** 0.5) * 4)) + min(35, int(os.path.getsize(p) / (500 * 1024)))))
+
+    batches, loads = [], []
+    for c, e in sorted(((cost(e), e) for e in entries), key=lambda x: x[0], reverse=True):
+        for idx, b in enumerate(batches):
+            if len(b) < 20 and loads[idx] + c <= ram_budget:
+                b.append(e)
+                loads[idx] += c
+                break
+        else:
+            batches.append([e])
+            loads.append(c)
+    return batches
+
+
 def match_continent(country_bbox, border_pbf=None):
     """Ordnet ein Land einem Kontinent zu, wenn dessen überlappende BBox das Land komplett umschließt."""
     if not country_bbox:
@@ -400,7 +463,7 @@ def match_continent(country_bbox, border_pbf=None):
 
 def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir, chunk_size, strategy, use_continents, skip_existing, dry_run, max_size_mb=2048):
     print(f"\n=== SCHRITT 3: Länder-Export (-s {strategy}) ===")
-    border_files = sorted(str(p) for p in Path(borders_dir).rglob("*.osm.pbf"))
+    border_files = sorted(str(p) for p in Path(borders_dir).rglob("*.osm.pbf") if ".tmp." not in p.name)
     if not border_files:
         print(f"Fehler: Keine *.osm.pbf Dateien in '{borders_dir}' gefunden.", file=sys.stderr)
         sys.exit(1)
@@ -447,14 +510,13 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
             continue
 
         source_pbf = planet_file if source_name == "planet" else os.path.join(continents_dir, f"{source_name}.osm.pbf")
-        c_size = chunk_size if chunk_size > 0 else len(entries)
-        num_chunks = math.ceil(len(entries) / c_size)
+        batches = make_batches(entries, chunk_size)
+        num_chunks = len(batches)
 
         print(f"::group::Quelle: '{source_name}' ({os.path.basename(source_pbf)}) -> {len(entries)} Länder in {num_chunks} Durchlauf/Durchläufen")
 
-        for i in range(num_chunks):
+        for i, chunk in enumerate(batches):
             print(f"Extracting Set {i + 1}/{num_chunks} from Continent {source_name} ({c_index+1}/{len(buckets.items())})")
-            chunk = entries[i * c_size : (i + 1) * c_size]
             config_file = f"extracts_{source_name}_part_{i + 1}_of_{num_chunks}.json"
 
             with open(config_file, "w") as f:
@@ -512,10 +574,9 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
             })
             queue.append((k_path, sub_out, cont))
 
-        c_size = chunk_size if chunk_size > 0 else len(sub_entries)
-        num_chunks = math.ceil(len(sub_entries) / c_size)
-        for i in range(num_chunks):
-            chunk = sub_entries[i * c_size : (i + 1) * c_size]
+        sub_batches = make_batches(sub_entries, chunk_size)
+        num_chunks = len(sub_batches)
+        for i, chunk in enumerate(sub_batches):
             cfg = f"extracts_split_{slugify(os.path.basename(sub_dir))}_part_{i + 1}_of_{num_chunks}.json"
             with open(cfg, "w") as f:
                 json.dump({"extracts": chunk}, f, indent=2)
@@ -539,7 +600,9 @@ def main():
         sys.exit(1)
 
     if not args.skip_borders:
-        step1_extract_borders(args.input, args.borders_dir, args.temp_file, args.keep_temp)
+        step1_extract_borders(args.input, args.borders_dir, args.temp_file, args.keep_temp, args.border_cache_dir)
+    else:
+        validate_and_cache_borders(args.borders_dir, args.border_cache_dir)
 
     if not args.skip_continents:
         step2_split_continents(args.input, args.continents_dir, args.continent_chunk_size)
