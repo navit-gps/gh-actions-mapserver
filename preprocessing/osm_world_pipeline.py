@@ -415,7 +415,7 @@ def get_bbox_from_pbf(pbf_file):
     return [float(x) for x in out.strip("()").split(",")]
 
 
-def make_batches(entries, chunk_size, ram_budget=170):
+def make_batches(entries, chunk_size, ram_budget=80):
     """Erstellt feste Chunks (chunk_size > 0) oder RAM-gewichtete First-Fit-Decreasing Batches (chunk_size == 0)."""
     if chunk_size > 0:
         return [entries[i * chunk_size : (i + 1) * chunk_size] for i in range(math.ceil(len(entries) / chunk_size))]
