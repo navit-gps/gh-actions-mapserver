@@ -32,7 +32,7 @@ MB_PER_100K_NODES = 12.0  # ~12 MB RAM pro 100.000 Nodes unter complete_ways
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Gesamt-Pipeline: Extrahiert Landesgrenzen, berechnet Node-Density-Tiles via pyosmium, teilt die Planet-PBF in Kontinente (-s simple) und exportiert alle Länder (-s complete_ways).",
+        description="Gesamt-Pipeline: Extrahiert Landesgrenzen, berechnet Node-Density-Tiles via C++ Wrapper, teilt die Planet-PBF in Kontinente (-s simple) und exportiert alle Länder (-s complete_ways).",
         epilog="Beispiele:\n"
                "  Komplettlauf:  python3 osm_world_pipeline.py -i planet-latest.osm.pbf\n"
                "  Ohne Borders:  python3 osm_world_pipeline.py -i planet-latest.osm.pbf --skip-borders --skip-existing",
@@ -158,8 +158,8 @@ def save_json_file(path, data):
 
 def compute_or_load_node_density(planet_file, grid_path, force_refresh=False):
     """
-    Zählt genau 1x alle Nodes im Planet-PBF via pyosmium C++ FileProcessor in 1°x1° Kacheln
-    und cached das Ergebnis dauerhaft als JSON-Dict (bis planet_file neuer ist oder --refresh-density gesetzt wird).
+    Zählt genau 1x alle Nodes im Planet-PBF via C++ Wrapper (run_planet_density.sh -> planet_density.cpp)
+    in 1°x1° Kacheln und cached das Ergebnis dauerhaft als JSON-Dict.
     """
     planet_mtime = os.path.getmtime(planet_file)
     if not force_refresh and os.path.exists(grid_path):
@@ -170,24 +170,33 @@ def compute_or_load_node_density(planet_file, grid_path, force_refresh=False):
                 print(f"Nutze gecachte Node-Density-Map ({len(data['tiles'])} aktive 1°-Kacheln) aus '{grid_path}'.")
                 return data["tiles"]
 
-    print(f"\n=== NODE-DENSITY-ANALYSE (pyosmium): Einmaliger 1°-Kachel-Scan über '{os.path.basename(planet_file)}' ===")
+    wrapper_sh = Path(__file__).resolve().parent / "run_planet_density.sh"
+    if not wrapper_sh.exists():
+        print(f"Fehler: C++ Wrapper-Skript '{wrapper_sh}' nicht gefunden.", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"\n=== NODE-DENSITY-ANALYSE (C++ Wrapper): Einmaliger 1°-Kachel-Scan über '{os.path.basename(planet_file)}' ===")
     start_t = time.time()
     w_bins = int(360 / GRID_STEP_DEG)
     h_bins = int(180 / GRID_STEP_DEG)
-    grid = [[0] * h_bins for _ in range(w_bins)]
     inv_step = 1.0 / GRID_STEP_DEG
-    total_nodes = 0
 
-    fp = osmium.FileProcessor(str(planet_file)).with_filter(osmium.filter.EntityFilter(osmium.osm.NODE))
-    for n in fp:
-        loc = n.location
-        if not loc.valid():
-            continue
-        gx = int(math.floor((loc.lon + 180.0) * inv_step))
-        gy = int(math.floor((loc.lat + 90.0) * inv_step))
-        if 0 <= gx < w_bins and 0 <= gy < h_bins:
-            grid[gx][gy] += 1
-            total_nodes += 1
+    raw_cpp_json = f"{grid_path}.cpp.tmp.json"
+    os.makedirs(os.path.dirname(os.path.abspath(raw_cpp_json)), exist_ok=True)
+    try:
+        subprocess.run(["bash", str(wrapper_sh), str(planet_file), raw_cpp_json], check=True)
+        cpp_data = load_json_file(raw_cpp_json)
+        if not isinstance(cpp_data.get("grid"), list) or len(cpp_data["grid"]) != w_bins:
+            print(f"Fehler: Ungültige JSON-Ausgabe von '{wrapper_sh}'.", file=sys.stderr)
+            sys.exit(1)
+        grid = cpp_data["grid"]
+        total_nodes = int(cpp_data.get("total_nodes", 0))
+    except subprocess.CalledProcessError as e:
+        print(f"Fehler bei Ausführung von '{wrapper_sh}': {e}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if os.path.exists(raw_cpp_json):
+            os.remove(raw_cpp_json)
 
     tiles = {}
     for gx in range(w_bins):
