@@ -11,6 +11,8 @@ import time
 import unicodedata
 from pathlib import Path
 
+import osmium
+
 # Lückenlose Welt-Partitionierung mit mind. 4° Überlappung (min_lon > max_lon = über Datumsgrenze ±180°)
 CONTINENTS = {
     "europe":        [-36.0, 27.0, 48.0, 90.0],
@@ -23,14 +25,17 @@ CONTINENTS = {
 }
 
 MAX_CACHE_AGE = 14 * 24 * 3600
+BASE_OVERHEAD_MB = 600.0
+GRID_STEP_DEG = 1.0  # 1° x 1° Kacheln (360 x 180 = 64.800 Kacheln)
+MB_PER_100K_NODES = 12.0  # ~12 MB RAM pro 100.000 Nodes unter complete_ways
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Gesamt-Pipeline: Extrahiert Landesgrenzen, teilt die Planet-PBF mit Überlappung in Kontinente (-s simple) und exportiert alle Länder (-s complete_ways).",
+        description="Gesamt-Pipeline: Extrahiert Landesgrenzen, berechnet Node-Density-Tiles via pyosmium, teilt die Planet-PBF in Kontinente (-s simple) und exportiert alle Länder (-s complete_ways).",
         epilog="Beispiele:\n"
-               "  Komplettlauf:  python3 osm_world_pipeline.py -i planet-latest.osm.pbf -c 2\n"
-               "  Ohne Borders:  python3 osm_world_pipeline.py -i planet-latest.osm.pbf -c 2 --skip-borders --skip-existing",
+               "  Komplettlauf:  python3 osm_world_pipeline.py -i planet-latest.osm.pbf\n"
+               "  Ohne Borders:  python3 osm_world_pipeline.py -i planet-latest.osm.pbf --skip-borders --skip-existing",
         formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument(
@@ -46,7 +51,7 @@ def parse_args():
     parser.add_argument(
         "--border-cache-dir",
         default="/mnt/navit-mapserver/border-cache",
-        help="Fallback-Cache für valide Grenzen bis 14 Tage (Standard: /mnt/navit-mapserver/border-cache)"
+        help="Fallback-Cache für valide Grenzen & Density-Grid (Standard: /mnt/navit-mapserver/border-cache)"
     )
     parser.add_argument(
         "--continents-dir",
@@ -72,7 +77,13 @@ def parse_args():
         "-c", "--chunk-size",
         type=int,
         default=0,
-        help="Anzahl der Länder pro Durchlauf bei complete_ways (Standard: 0 = dynamisches RAM-Batching für 10 GB RAM)"
+        help="Feste Anzahl Länder pro Durchlauf (Standard: 0 = Node-Density-Batching; 1 = immer 1er-Batches)"
+    )
+    parser.add_argument(
+        "--max-ram-mb",
+        type=int,
+        default=8000,
+        help="RAM-Budget pro Durchlauf in MB für Node-Density-Batching (Standard: 8000 für 10 GB VM-RAM)"
     )
     parser.add_argument(
         "--continent-chunk-size",
@@ -108,6 +119,11 @@ def parse_args():
         help="Bereits vorhandene Länder-PBFs in --output-dir überspringen (Resume)"
     )
     parser.add_argument(
+        "--refresh-density",
+        action="store_true",
+        help="Erzwingt Neuberechnung der Node-Density-Map (1x Scan aller Nodes)"
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Erzeugt in Schritt 3 nur die JSON-Konfigurationsdateien ohne osmium extract auszuführen"
@@ -120,6 +136,125 @@ def slugify(text):
         text = text.replace(a, b)
     s = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii").lower()
     return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "unknown"
+
+
+def load_json_file(path):
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_json_file(path, data):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def compute_or_load_node_density(planet_file, grid_path, force_refresh=False):
+    """
+    Zählt genau 1x alle Nodes im Planet-PBF via pyosmium C++ FileProcessor in 1°x1° Kacheln
+    und cached das Ergebnis dauerhaft als JSON-Dict (bis planet_file neuer ist oder --refresh-density gesetzt wird).
+    """
+    planet_mtime = os.path.getmtime(planet_file)
+    if not force_refresh and os.path.exists(grid_path):
+        grid_mtime = os.path.getmtime(grid_path)
+        if grid_mtime >= planet_mtime and (time.time() - grid_mtime) <= MAX_CACHE_AGE:
+            data = load_json_file(grid_path)
+            if data.get("tiles"):
+                print(f"Nutze gecachte Node-Density-Map ({len(data['tiles'])} aktive 1°-Kacheln) aus '{grid_path}'.")
+                return data["tiles"]
+
+    print(f"\n=== NODE-DENSITY-ANALYSE (pyosmium): Einmaliger 1°-Kachel-Scan über '{os.path.basename(planet_file)}' ===")
+    start_t = time.time()
+    w_bins = int(360 / GRID_STEP_DEG)
+    h_bins = int(180 / GRID_STEP_DEG)
+    grid = [[0] * h_bins for _ in range(w_bins)]
+    inv_step = 1.0 / GRID_STEP_DEG
+    total_nodes = 0
+
+    fp = osmium.FileProcessor(str(planet_file)).with_filter(osmium.filter.EntityFilter(osmium.osm.NODE))
+    for n in fp:
+        loc = n.location
+        if not loc.valid():
+            continue
+        gx = int(math.floor((loc.lon + 180.0) * inv_step))
+        gy = int(math.floor((loc.lat + 90.0) * inv_step))
+        if 0 <= gx < w_bins and 0 <= gy < h_bins:
+            grid[gx][gy] += 1
+            total_nodes += 1
+
+    tiles = {}
+    for gx in range(w_bins):
+        lon_idx = int(gx - (180.0 * inv_step))
+        col = grid[gx]
+        for gy in range(h_bins):
+            cnt = col[gy]
+            if cnt > 0:
+                lat_idx = int(gy - (90.0 * inv_step))
+                tiles[f"{lon_idx}:{lat_idx}"] = cnt
+
+    elapsed = time.time() - start_t
+    print(f"Node-Density-Scan abgeschlossen in {elapsed:.1f}s: {total_nodes:,} Nodes in {len(tiles):,} Kacheln erfasst.")
+    save_json_file(grid_path, {
+        "grid_step_deg": GRID_STEP_DEG,
+        "total_nodes": total_nodes,
+        "planet_mtime": planet_mtime,
+        "created": int(time.time()),
+        "tiles": tiles
+    })
+    return tiles
+
+
+def get_polygon_nodes(border_pbf, density_tiles):
+    """Liest nur die kleine Grenz-PBF (wenige KB) aus, bestimmt die Kacheln und schlägt im Dict nach."""
+    if not density_tiles:
+        return 0
+
+    poly_cells = set()
+    for n in osmium.FileProcessor(str(border_pbf)).with_filter(osmium.filter.EntityFilter(osmium.osm.NODE)):
+        if n.location.valid():
+            gx = int(math.floor(n.location.lon / GRID_STEP_DEG))
+            gy = int(math.floor(n.location.lat / GRID_STEP_DEG))
+            poly_cells.add((gx, gy))
+
+    by_y = {}
+    for gx, gy in poly_cells:
+        by_y.setdefault(gy, []).append(gx)
+
+    filled_cells = set(poly_cells)
+    for gy, xs in by_y.items():
+        if len(xs) >= 2:
+            x_lo, x_hi = min(xs), max(xs)
+            if (x_hi - x_lo) < 180:
+                for gx in range(x_lo, x_hi + 1):
+                    filled_cells.add((gx, gy))
+
+    return sum(density_tiles.get(f"{gx}:{gy}", 0) for gx, gy in filled_cells)
+
+
+def build_country_node_index(border_files, density_tiles):
+    """
+    Berechnet für alle Grenz-PBFs einmalig die (node_sum, est_net_ram_mb) als Dict {border_path: (nodes, net_mb)},
+    damit auch Sub-Splits und alle Buckets ohne erneutes Lesen darauf zugreifen.
+    """
+    index = {}
+    for border_path in border_files:
+        pbf_kb = os.path.getsize(border_path) / 1024.0
+        node_sum = get_polygon_nodes(border_path, density_tiles)
+        if node_sum > 0:
+            est_mb = (node_sum / 100_000.0 + pbf_kb * 0.05) * MB_PER_100K_NODES
+        else:
+            bbox = get_bbox_from_pbf(border_path)
+            area = abs((bbox[2] - bbox[0]) * (bbox[3] - bbox[1])) if bbox else 0.0
+            est_mb = ((area ** 0.5) * 15.0 + pbf_kb * 0.2) * MB_PER_100K_NODES
+        index[border_path] = (node_sum, round(max(80.0, est_mb), 1))
+    return index
 
 
 def validate_and_cache_borders(borders_dir, cache_dir):
@@ -151,19 +286,13 @@ def validate_and_cache_borders(borders_dir, cache_dir):
             cached.unlink(missing_ok=True)
 
 
-def parse_opl_relations(pbf_file, target_levels):
-    opl_output = subprocess.check_output(
-        ["osmium", "cat", "-t", "relation", "-f", "opl", str(pbf_file)],
-        text=True
-    )
+def parse_relations(pbf_file, target_levels):
+    """Liest Relation-Metadaten direkt über pyosmium aus."""
     rels = []
-    for line in opl_output.splitlines():
-        if not line.startswith("r"):
-            continue
-        parts = line.split(" ")
-        tags_part = next((p[1:] for p in parts if p.startswith("T")), "")
-        tags = dict(item.split("=", 1) for item in tags_part.split(",") if "=" in item)
-        lvl = int(tags["admin_level"]) if tags.get("admin_level", "").isdigit() else 0
+    for r in osmium.FileProcessor(str(pbf_file)).with_filter(osmium.filter.EntityFilter(osmium.osm.RELATION)):
+        tags = r.tags
+        lvl_str = tags.get("admin_level", "")
+        lvl = int(lvl_str) if lvl_str.isdigit() else 0
         if lvl not in target_levels:
             continue
         iso1 = (tags.get("ISO3166-1") or tags.get("ISO3166-1:alpha2") or "").replace("/", "_").strip()
@@ -173,19 +302,20 @@ def parse_opl_relations(pbf_file, target_levels):
             if lvl == 2
             else (tags.get("name") or tags.get("name:en"))
         )
+        rel_id_str = f"r{r.id}"
         rels.append({
-            "rel_id": parts[0],
+            "rel_id": rel_id_str,
             "level": lvl,
             "iso1": iso1,
             "iso2": iso2,
-            "slug": slugify(raw_name or iso2 or iso1 or parts[0]),
+            "slug": slugify(raw_name or iso2 or iso1 or rel_id_str),
         })
     return rels
 
 
 def split_border_next_level(source_pbf, parent_border_pbf, target_subdir):
     """Extrahiert die nächste verfügbare admin_level-Ebene (z.B. 2->3 oder 2->4->5) in target_subdir."""
-    parents = parse_opl_relations(parent_border_pbf, {2, 3, 4, 5})
+    parents = parse_relations(parent_border_pbf, {2, 3, 4, 5})
     if not parents:
         return []
     parent = min(parents, key=lambda r: r["level"])
@@ -208,7 +338,7 @@ def split_border_next_level(source_pbf, parent_border_pbf, target_subdir):
         stderr=subprocess.DEVNULL
     )
     try:
-        kids = parse_opl_relations(tmp_sub, cand_levels)
+        kids = parse_relations(tmp_sub, cand_levels)
         if p_lvl == 2 and parent["iso1"]:
             kids = [r for r in kids if r["iso1"] == parent["iso1"] or r["iso2"].startswith(f"{parent['iso1']}-")]
         elif p_lvl >= 3 and kids:
@@ -227,7 +357,7 @@ def split_border_next_level(source_pbf, parent_border_pbf, target_subdir):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL
             )
-            valid_ids = {r["rel_id"] for r in parse_opl_relations(clip_tmp, cand_levels)}
+            valid_ids = {r["rel_id"] for r in parse_relations(clip_tmp, cand_levels)}
             os.remove(clip_tmp)
             kids = [r for r in kids if r["rel_id"] in valid_ids]
 
@@ -282,7 +412,7 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp, cache_
         )
 
         print("2/3: Lese Länder-Relationen und ISO-Codes aus...")
-        countries = parse_opl_relations(temp_file, {2})
+        countries = parse_relations(temp_file, {2})
 
         seen_codes = set()
         count = 0
@@ -322,7 +452,7 @@ def step1_extract_borders(planet_file, borders_dir, temp_file, keep_temp, cache_
                 cur = queue.pop(0)
                 if match_continent(get_bbox_from_pbf(cur), cur) is not None:
                     continue
-                rels = parse_opl_relations(cur, {2, 3, 4, 5})
+                rels = parse_relations(cur, {2, 3, 4, 5})
                 if not rels or min(r["level"] for r in rels) > 5:
                     continue
                 sub_dir = cur.replace(".osm.pbf", "")
@@ -381,7 +511,7 @@ def step2_split_continents(planet_file, continents_dir, continent_chunk_size):
         extracts = [x["extract"] for x in chunk]
         config_file = os.path.join(continents_dir, f"continents_part_{i + 1}_of_{num_chunks}.json")
 
-        with open(config_file, "w") as f:
+        with open(config_file, "w", encoding="utf-8") as f:
             json.dump({"extracts": extracts}, f, indent=2)
 
         print(f"Schneide Kontinent-Paket {i + 1}/{num_chunks} ({', '.join(names)}) mit '-s simple'...")
@@ -405,38 +535,64 @@ def step2_split_continents(planet_file, continents_dir, continent_chunk_size):
 
 
 def get_bbox_from_pbf(pbf_file):
-    """Liest die Bounding Box eines Landes aus der Grenz-PBF aus."""
-    out = subprocess.check_output(
-        ["osmium", "fileinfo", "-e", "-g", "data.bbox", pbf_file],
-        text=True
-    ).strip()
-    if not out or out == "()":
+    """Liest die Bounding Box eines Landes aus dem PBF-Header via pyosmium."""
+    reader = osmium.io.Reader(str(pbf_file), osmium.osm.NOTHING)
+    try:
+        box = reader.header().box()
+        if box.valid():
+            return [box.bottom_left.lon, box.bottom_left.lat, box.top_right.lon, box.top_right.lat]
         return None
-    return [float(x) for x in out.strip("()").split(",")]
+    finally:
+        reader.close()
 
 
-def make_batches(entries, chunk_size, ram_budget=80):
-    """Erstellt feste Chunks (chunk_size > 0) oder RAM-gewichtete First-Fit-Decreasing Batches (chunk_size == 0)."""
+def make_batches(entries, chunk_size, max_ram_mb=8000, country_node_index=None, density_tiles=None):
+    """
+    Erstellt Batches und gibt eine Liste von (chunk_entries, total_nodes, est_total_ram_mb) zurück.
+    Nutzt das vorberechnete country_node_index-Dict ohne erneuten Scan.
+    """
+    country_node_index = country_node_index if country_node_index is not None else {}
+    items = []
+    for e in entries:
+        b_path = e["polygon"]["file_name"]
+        if b_path not in country_node_index:
+            country_node_index.update(build_country_node_index([b_path], density_tiles))
+        nodes, net_mb = country_node_index[b_path]
+        items.append((net_mb, nodes, e))
+
     if chunk_size > 0:
-        return [entries[i * chunk_size : (i + 1) * chunk_size] for i in range(math.ceil(len(entries) / chunk_size))]
+        batches = []
+        for i in range(math.ceil(len(items) / chunk_size)):
+            part = items[i * chunk_size : (i + 1) * chunk_size]
+            batches.append((
+                [x[2] for x in part],
+                sum(x[1] for x in part),
+                round(BASE_OVERHEAD_MB + sum(x[0] for x in part), 1)
+            ))
+        return batches
 
-    def cost(entry):
-        p = entry["polygon"]["file_name"]
-        bbox = get_bbox_from_pbf(p)
-        area = abs((bbox[2] - bbox[0]) * (bbox[3] - bbox[1])) if bbox else 0.0
-        return max(6, min(100, min(85, int((area ** 0.5) * 4)) + min(35, int(os.path.getsize(p) / (500 * 1024)))))
+    usable_net_budget = max(1200.0, float(max_ram_mb) - BASE_OVERHEAD_MB)
+    items.sort(key=lambda x: x[0], reverse=True)
 
-    batches, loads = [], []
-    for c, e in sorted(((cost(e), e) for e in entries), key=lambda x: x[0], reverse=True):
-        for idx, b in enumerate(batches):
-            if len(b) < 20 and loads[idx] + c <= ram_budget:
-                b.append(e)
-                loads[idx] += c
+    packed = []  # Liste aus [entries_list, net_load_mb, node_sum, is_forced_single]
+    for net_cost_mb, nodes, e in items:
+        is_heavy = net_cost_mb >= usable_net_budget * 0.45 or nodes >= 25_000_000
+        if is_heavy:
+            packed.append([[e], net_cost_mb, nodes, True])
+            continue
+
+        for b in packed:
+            if b[3]:
+                continue
+            if len(b[0]) < 12 and b[1] + net_cost_mb <= usable_net_budget:
+                b[0].append(e)
+                b[1] += net_cost_mb
+                b[2] += nodes
                 break
         else:
-            batches.append([e])
-            loads.append(c)
-    return batches
+            packed.append([[e], net_cost_mb, nodes, False])
+
+    return [(b[0], b[2], round(BASE_OVERHEAD_MB + b[1], 1)) for b in packed]
 
 
 def match_continent(country_bbox, border_pbf=None):
@@ -455,20 +611,25 @@ def match_continent(country_bbox, border_pbf=None):
             if (c_min_lon >= b_min_lon and c_max_lon <= 180.0) or (c_min_lon >= -180.0 and c_max_lon <= b_max_lon):
                 return name
             if border_pbf:
-                nodes = subprocess.check_output(["osmium", "cat", "-t", "node", "-f", "opl", str(border_pbf)], text=True)
-                if not any(b_max_lon < float(p[1:]) < b_min_lon for l in nodes.splitlines() for p in l.split(" ") if p.startswith("x")):
+                lons = [
+                    n.location.lon
+                    for n in osmium.FileProcessor(str(border_pbf)).with_filter(osmium.filter.EntityFilter(osmium.osm.NODE))
+                    if n.location.valid()
+                ]
+                if not any(b_max_lon < lon < b_min_lon for lon in lons):
                     return name
     return None
 
 
-def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir, chunk_size, strategy, use_continents, skip_existing, dry_run, max_size_mb=2048):
-    print(f"\n=== SCHRITT 3: Länder-Export (-s {strategy}) ===")
+def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir, chunk_size, strategy, use_continents, skip_existing, dry_run, max_size_mb=2048, max_ram_mb=8000, density_tiles=None):
+    print(f"\n=== SCHRITT 3: Länder-Export (-s {strategy}, Budget: {max_ram_mb} MB) ===")
     border_files = sorted(str(p) for p in Path(borders_dir).rglob("*.osm.pbf") if ".tmp." not in p.name)
     if not border_files:
         print(f"Fehler: Keine *.osm.pbf Dateien in '{borders_dir}' gefunden.", file=sys.stderr)
         sys.exit(1)
 
     os.makedirs(output_dir, exist_ok=True)
+    country_node_index = build_country_node_index(border_files, density_tiles)
 
     buckets = {name: [] for name in CONTINENTS}
     buckets["planet"] = []
@@ -510,20 +671,21 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
             continue
 
         source_pbf = planet_file if source_name == "planet" else os.path.join(continents_dir, f"{source_name}.osm.pbf")
-        batches = make_batches(entries, chunk_size)
+        batches = make_batches(entries, chunk_size, max_ram_mb=max_ram_mb, country_node_index=country_node_index, density_tiles=density_tiles)
         num_chunks = len(batches)
+        single_count = sum(1 for chunk, _, _ in batches if len(chunk) == 1)
 
-        print(f"::group::Quelle: '{source_name}' ({os.path.basename(source_pbf)}) -> {len(entries)} Länder in {num_chunks} Durchlauf/Durchläufen")
+        print(f"::group::Quelle: '{source_name}' ({os.path.basename(source_pbf)}) -> {len(entries)} Länder in {num_chunks} Durchläufen ({single_count}x 1er-Batch)")
 
-        for i, chunk in enumerate(batches):
-            print(f"Extracting Set {i + 1}/{num_chunks} from Continent {source_name} ({c_index+1}/{len(buckets.items())})")
+        for i, (chunk, chunk_nodes, est_total) in enumerate(batches):
+            print(f"Extracting Set {i + 1}/{num_chunks} from Continent {source_name} ({c_index+1}/{len(buckets.items())}) [~{chunk_nodes/1e6:.1f}M Nodes | Schätzung: ~{est_total:.0f} MB]")
             config_file = f"extracts_{source_name}_part_{i + 1}_of_{num_chunks}.json"
 
-            with open(config_file, "w") as f:
+            with open(config_file, "w", encoding="utf-8") as f:
                 json.dump({"extracts": chunk}, f, indent=2)
 
             isos_in_chunk = [os.path.basename(x["output"]).replace(".osm.pbf", "") for x in chunk]
-            print(f"  --- [{source_name}] Durchlauf {i + 1}/{num_chunks}: {', '.join(isos_in_chunk)} ---")
+            print(f"  --- [{source_name}] Durchlauf {i + 1}/{num_chunks} ({len(chunk)}x): {', '.join(isos_in_chunk)} ---")
 
             if dry_run:
                 continue
@@ -544,7 +706,7 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
                 print(f"Fehler bei [{source_name}] Durchlauf {i + 1}: {e}", file=sys.stderr)
                 print(f"Die Config '{config_file}' wurde zur Fehlersuche behalten.", file=sys.stderr)
                 sys.exit(1)
-        
+
         print("::endgroup::")
 
     # Rekursiver Größen-Split (> max_size_mb) direkt aus den exportierten Dateien
@@ -574,11 +736,11 @@ def step3_extract_countries(planet_file, borders_dir, continents_dir, output_dir
             })
             queue.append((k_path, sub_out, cont))
 
-        sub_batches = make_batches(sub_entries, chunk_size)
+        sub_batches = make_batches(sub_entries, chunk_size, max_ram_mb=max_ram_mb, country_node_index=country_node_index, density_tiles=density_tiles)
         num_chunks = len(sub_batches)
-        for i, chunk in enumerate(sub_batches):
+        for i, (chunk, _, _) in enumerate(sub_batches):
             cfg = f"extracts_split_{slugify(os.path.basename(sub_dir))}_part_{i + 1}_of_{num_chunks}.json"
-            with open(cfg, "w") as f:
+            with open(cfg, "w", encoding="utf-8") as f:
                 json.dump({"extracts": chunk}, f, indent=2)
             try:
                 subprocess.run(["osmium", "extract", "-s", strategy, "-c", cfg, out_path, "--overwrite"], check=True)
@@ -599,10 +761,14 @@ def main():
         print(f"Fehler: Eingabedatei '{args.input}' nicht gefunden.", file=sys.stderr)
         sys.exit(1)
 
+    grid_path = os.path.join(args.border_cache_dir, "node-density-1deg.json")
+
     if not args.skip_borders:
         step1_extract_borders(args.input, args.borders_dir, args.temp_file, args.keep_temp, args.border_cache_dir)
     else:
         validate_and_cache_borders(args.borders_dir, args.border_cache_dir)
+
+    density_tiles = compute_or_load_node_density(args.input, grid_path, force_refresh=args.refresh_density)
 
     if not args.skip_continents:
         step2_split_continents(args.input, args.continents_dir, args.continent_chunk_size)
@@ -617,7 +783,9 @@ def main():
         use_continents=(not args.skip_continents),
         skip_existing=args.skip_existing,
         dry_run=args.dry_run,
-        max_size_mb=args.max_size_mb
+        max_size_mb=args.max_size_mb,
+        max_ram_mb=args.max_ram_mb,
+        density_tiles=density_tiles
     )
 
     if args.dry_run:
