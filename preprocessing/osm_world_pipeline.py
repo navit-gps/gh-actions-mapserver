@@ -619,12 +619,12 @@ def match_continent(country_bbox, border_pbf=None):
             if (c_min_lon >= b_min_lon and c_max_lon <= 180.0) or (c_min_lon >= -180.0 and c_max_lon <= b_max_lon):
                 return name
             if border_pbf:
-                lons = [
-                    n.location.lon
-                    for n in osmium.FileProcessor(str(border_pbf)).with_filter(osmium.filter.EntityFilter(osmium.osm.NODE))
-                    if n.location.valid()
-                ]
-                if not any(b_max_lon < lon < b_min_lon for lon in lons):
+                fp = osmium.FileProcessor(str(border_pbf)).with_filter(osmium.filter.EntityFilter(osmium.osm.NODE))
+                for n in fp:
+                    loc = n.location
+                    if loc.valid() and b_max_lon < loc.lon < b_min_lon:
+                        break
+                else:
                     return name
     return None
 
