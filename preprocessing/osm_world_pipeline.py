@@ -544,15 +544,14 @@ def step2_split_continents(planet_file, continents_dir, continent_chunk_size):
 
 
 def get_bbox_from_pbf(pbf_file):
-    """Liest die Bounding Box eines Landes aus dem PBF-Header via pyosmium."""
-    reader = osmium.io.Reader(str(pbf_file), osmium.osm.NOTHING)
-    try:
-        box = reader.header().box()
-        if box.valid():
-            return [box.bottom_left.lon, box.bottom_left.lat, box.top_right.lon, box.top_right.lat]
+    """Liest die Bounding Box eines Landes aus der Grenz-PBF aus (via osmium fileinfo)."""
+    out = subprocess.check_output(
+        ["osmium", "fileinfo", "-e", "-g", "data.bbox", pbf_file],
+        text=True
+    ).strip()
+    if not out or out == "()":
         return None
-    finally:
-        reader.close()
+    return [float(x) for x in out.strip("()").split(",")]
 
 
 def make_batches(entries, chunk_size, max_ram_mb=8000, country_node_index=None, density_tiles=None):
