@@ -592,7 +592,7 @@ def make_batches(entries, chunk_size, max_ram_mb=8000, country_node_index=None, 
         for b in packed:
             if b[3]:
                 continue
-            if len(b[0]) < 12 and b[1] + net_cost_mb <= usable_net_budget:
+            if len(b[0]) < 4 and b[1] + net_cost_mb <= usable_net_budget:
                 b[0].append(e)
                 b[1] += net_cost_mb
                 b[2] += nodes
