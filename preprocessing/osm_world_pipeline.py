@@ -221,15 +221,51 @@ def compute_or_load_node_density(planet_file, grid_path, force_refresh=False):
 
 
 def get_polygon_nodes(border_pbf, density_tiles):
-    """Liest nur die kleine Grenz-PBF (wenige KB) aus, bestimmt die Kacheln und schlägt im Dict nach."""
+    """
+    Streaming-Ansatz: Nimmt nur BBox aus Datei-Header und schätzt Grid-Kacheln.
+    Vermeidet Memory-Leak durch osmium.FileProcessor Loop bei großen PBFs.
+    Border-PBFs sind klein (wenige KB), daher akzeptable Schätzung.
+    """
     if not density_tiles:
         return 0
 
+    # BBox aus Datei-Header - sehr schnell, kein RAM-Overhead
+    try:
+        result = subprocess.run(
+            ["osmium", "fileinfo", "-e", "-g", "data.bbox"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            parts = result.stdout.strip().split()
+            bbox = {
+                "min_lon": float(parts[0]),
+                "max_lon": float(parts[2]),
+                "min_lat": float(parts[1]),
+                "max_lat": float(parts[3]) if len(parts) > 3 else float(parts[-1])
+            }
+        else:
+            # Fallback: pyosmium Header-Box (leer = Weltweite Abdeckung)
+            with osmium.FileProcessor(str(border_pbf)) as fp:
+                bbox = fp.header().box.to_tuple()
+    except Exception:
+        # Ultimate Fallback: Weltweite Abdeckung
+        bbox = (-180.0, -90.0, 180.0, 90.0)
+
+    min_lon, max_lon, min_lat, max_lat = bbox
+
+    # Grid-Kacheln im BBox berechnen - kein Loop über Nodes!
     poly_cells = set()
-    for n in osmium.FileProcessor(str(border_pbf)).with_filter(osmium.filter.EntityFilter(osmium.osm.NODE)):
-        if n.location.valid():
-            gx = int(math.floor(n.location.lon / GRID_STEP_DEG))
-            gy = int(math.floor(n.location.lat / GRID_STEP_DEG))
+    gx_lo = int(math.floor(min_lon / GRID_STEP_DEG))
+    gy_lo = int(math.floor(min_lat / GRID_STEP_DEG))
+    gx_hi = int(math.ceil(max_lon / GRID_STEP_DEG))
+    gy_hi = int(math.ceil(max_lat / GRID_STEP_DEG))
+
+    for gx in range(gx_lo, gx_hi + 1):
+        for gy in range(gy_lo, gy_hi + 1):
             poly_cells.add((gx, gy))
 
     by_y = {}
